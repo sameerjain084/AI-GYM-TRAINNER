@@ -37,7 +37,7 @@
     - Built-in `+` file attachment inside `st.chat_input` (`accept_file=True`).
     - Upload any meal photo (`png`, `jpg`, `jpeg`, `webp`) and get approximate calories, macros, and gym-friendly suggestions via **`qwen/qwen3.8-27b`** on Groq.
 
-- **🛡️ Step 3 — Guardrails *(Planned)***
+- **🛡️ Step 3 — Guardrails *(Executed)***
   - Safety, injury-disclaimer enforcement, prompt-injection protection, and strict dietary moderation (e.g., ensuring vegetarian queries never return egg/meat options).
 
 - **📊 Step 4 — Observability *(Planned)***
