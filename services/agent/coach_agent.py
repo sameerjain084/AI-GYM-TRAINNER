@@ -5,6 +5,11 @@ from dotenv import load_dotenv
 from groq import Groq
 
 from services.agent.tools import TOOL_SCHEMAS, execute_tool
+from services.agent.fallback import (
+    gemini_text_fallback,
+    gemini_vision_fallback,
+    heuristic_offline_reply,
+)
 
 load_dotenv()
 
@@ -34,37 +39,51 @@ def get_groq_client() -> Groq:
         raise ValueError("GROQ_API_KEY missing in .env file.")
     return Groq(api_key=api_key)
 
-def analyze_diet_image(image_bytes: bytes, mime_type: str, user_question: str = "") -> str:
-    """Analyze an uploaded diet/meal image using a vision model."""
-    client = get_groq_client()
-    b64_image = base64.b64encode(image_bytes).decode("utf-8")
 
+def analyze_diet_image(image_bytes: bytes, mime_type: str, user_question: str = "") -> str:
+    """Analyze an uploaded diet/meal image: Groq Vision -> Gemini Vision -> Offline fallback."""
     prompt = (
         user_question.strip()
         or "Analyze this Indian meal/diet photo. Estimate approximate calories and macros (protein, carbs, fats), and suggest improvements for gym/muscle recovery."
     )
 
-    response = client.chat.completions.create(
-        model=VISION_MODEL,
-        messages=[
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": prompt},
-                    {
-                        "type": "image_url",
-                        "image_url": {"url": f"data:{mime_type};base64,{b64_image}"},
-                    },
-                ],
-            }
-        ],
-        temperature=0.4,
-    )
-    return response.choices[0].message.content or "Sorry, could not analyze the image."
+    # Layer 1: Groq Vision
+    try:
+        client = get_groq_client()
+        b64_image = base64.b64encode(image_bytes).decode("utf-8")
+
+        response = client.chat.completions.create(
+            model=VISION_MODEL,
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": prompt},
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": f"data:{mime_type};base64,{b64_image}"},
+                        },
+                    ],
+                }
+            ],
+            temperature=0.4,
+        )
+        return response.choices[0].message.content or "Sorry, could not analyze the image."
+    except Exception as e:
+        print(f"[Fallback] Groq vision failed: {e}")
+
+    # Layer 2: Gemini Vision
+    try:
+        return gemini_vision_fallback(image_bytes, mime_type, prompt)
+    except Exception as e:
+        print(f"[Fallback] Gemini vision failed: {e}")
+
+    # Layer 3: Offline message
+    return "⚠️ Abhi image analysis service busy hai. Thodi der baad dobara upload karke try karo!"
 
 
-def run_coach_agent(user_message: str, verbose: bool = True) -> str:
-    """Run the Agentic loop: LLM -> optional tool calls -> final answer."""
+def _run_groq_agent(user_message: str, verbose: bool = True) -> str:
+    """Run the Agentic loop on Groq: LLM -> optional tool calls -> final answer."""
     client = get_groq_client()
 
     messages = [
@@ -111,8 +130,28 @@ def run_coach_agent(user_message: str, verbose: bool = True) -> str:
     return "Reached maximum tool steps without a final answer."
 
 
+def run_coach_agent(user_message: str, verbose: bool = True) -> str:
+    """Primary Groq -> Gemini Fallback -> Heuristic Offline Fallback."""
+    # Layer 1: Groq (Primary)
+    try:
+        return _run_groq_agent(user_message, verbose=verbose)
+    except Exception as e:
+        if verbose:
+            print(f"[Fallback] Groq agent failed: {e}")
+
+    # Layer 2: Gemini (Backup API)
+    try:
+        return gemini_text_fallback(user_message, system_prompt=SYSTEM_PROMPT)
+    except Exception as e:
+        if verbose:
+            print(f"[Fallback] Gemini agent failed: {e}")
+
+    # Layer 3: Offline Heuristic (SQLite + ChromaDB RAG)
+    return heuristic_offline_reply(user_message)
+
+
 if __name__ == "__main__":
-    test_query = "Hi,kaise ho?"
+    test_query = "Hi, kaise ho?"
     print(f"User: {test_query}\n")
     reply = run_coach_agent(test_query)
     print("\nCoach:\n" + reply)
