@@ -114,9 +114,10 @@ def main():
                 sets_done = int(st.session_state.get("sets_completed", 0))
                 total_reps = int(st.session_state.get("reps", 0))
                 if total_reps > 0:
+                    reps_to_log = int(st.session_state.get("reps_per_set", total_reps))
                     log_workout(
                         exercise=exercise,
-                        reps=total_reps,
+                        reps=reps_to_log,
                         sets=max(sets_done, 1),
                         notes="Auto-saved from live camera session",
                     )
