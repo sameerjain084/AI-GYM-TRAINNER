@@ -4,7 +4,27 @@ from google.genai import types
 from services.agent.tools import execute_tool
 
 
-def gemini_text_fallback(prompt: str, system_prompt: str = "") -> str:
+GEMINI_MODEL = "gemini-2.5-flash"
+
+
+def _extract_gemini_usage(resp) -> dict:
+    """Extract token usage metadata from Google GenAI response."""
+    usage = getattr(resp, "usage_metadata", None)
+    if not usage:
+        return {"model": GEMINI_MODEL}
+
+    in_tok = getattr(usage, "prompt_token_count", 0) or 0
+    out_tok = getattr(usage, "candidates_token_count", 0) or 0
+    total_tok = getattr(usage, "total_token_count", in_tok + out_tok) or (in_tok + out_tok)
+    return {
+        "model": GEMINI_MODEL,
+        "input_tokens": int(in_tok),
+        "output_tokens": int(out_tok),
+        "total_tokens": int(total_tok),
+    }
+
+
+def gemini_text_fallback(prompt: str, system_prompt: str = "") -> tuple[str, dict]:
     """Fallback #1: Gemini API jab Groq fail/rate-limit ho."""
     api_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
     if not api_key:
@@ -13,13 +33,13 @@ def gemini_text_fallback(prompt: str, system_prompt: str = "") -> str:
     client = genai.Client(api_key=api_key)
     full_prompt = f"{system_prompt}\n\nUser: {prompt}" if system_prompt else prompt
     resp = client.models.generate_content(
-        model="gemini-2.5-flash",
+        model=GEMINI_MODEL,
         contents=full_prompt,
     )
-    return resp.text or ""
+    return resp.text or "", _extract_gemini_usage(resp)
 
 
-def gemini_vision_fallback(image_bytes: bytes, mime_type: str, prompt: str) -> str:
+def gemini_vision_fallback(image_bytes: bytes, mime_type: str, prompt: str) -> tuple[str, dict]:
     """Vision Fallback: Gemini jab Groq vision (qwen/qwen3.8-27b) fail ho."""
     api_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
     if not api_key:
@@ -27,13 +47,13 @@ def gemini_vision_fallback(image_bytes: bytes, mime_type: str, prompt: str) -> s
 
     client = genai.Client(api_key=api_key)
     resp = client.models.generate_content(
-        model="gemini-2.5-flash",
+        model=GEMINI_MODEL,
         contents=[
             types.Part.from_bytes(data=image_bytes, mime_type=mime_type),
             prompt,
         ],
     )
-    return resp.text or ""
+    return resp.text or "", _extract_gemini_usage(resp)
 
 
 def heuristic_offline_reply(user_query: str) -> str:

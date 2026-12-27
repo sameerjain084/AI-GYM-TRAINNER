@@ -1,6 +1,8 @@
 import json
 import os
 import base64
+import time
+from services.observability import log_trace
 from dotenv import load_dotenv
 from groq import Groq
 
@@ -42,14 +44,23 @@ def get_groq_client() -> Groq:
 
 
 def analyze_diet_image(image_bytes: bytes, mime_type: str, user_question: str = "") -> str:
-    """Analyze an uploaded diet/meal image: Input Guardrail -> Groq Vision -> Gemini Vision -> Offline -> Output Guardrail."""
-    # Optional user question ho toh usko pehle validate karo
+    """Analyze an uploaded diet/meal image: Input Guardrail -> Groq Vision -> Gemini Vision -> Offline -> Output Guardrail -> Trace."""
+    t0 = time.perf_counter()
     input_flags = []
     clean_question = user_question.strip()
 
     if clean_question:
         in_check = validate_input(clean_question)
         if not in_check.allowed:
+            log_trace(
+                name="diet_image",
+                user_input=clean_question,
+                output=in_check.text,
+                provider="blocked",
+                latency_ms=(time.perf_counter() - t0) * 1000,
+                guardrail_flags=in_check.flags,
+                blocked_reason=in_check.blocked_reason,
+            )
             return in_check.text
         clean_question = in_check.text
         input_flags = in_check.flags
@@ -64,6 +75,8 @@ def analyze_diet_image(image_bytes: bytes, mime_type: str, user_question: str = 
     )
 
     raw_reply = ""
+    provider = "none"
+    trace_meta = {}
 
     # Layer 1: Groq Vision
     try:
@@ -87,27 +100,62 @@ def analyze_diet_image(image_bytes: bytes, mime_type: str, user_question: str = 
             temperature=0.4,
         )
         raw_reply = response.choices[0].message.content or ""
+        if raw_reply:
+            provider = "groq"
+            if getattr(response, "usage", None):
+                in_tok = response.usage.prompt_tokens or 0
+                out_tok = response.usage.completion_tokens or 0
+                trace_meta = {
+                    "model": VISION_MODEL,
+                    "input_tokens": in_tok,
+                    "output_tokens": out_tok,
+                    "total_tokens": getattr(response.usage, "total_tokens", in_tok + out_tok),
+                }
     except Exception as e:
         print(f"[Fallback] Groq vision failed: {e}")
 
     # Layer 2: Gemini Vision
     if not raw_reply:
         try:
-            raw_reply = gemini_vision_fallback(image_bytes, mime_type, prompt)
+            raw_reply, trace_meta = gemini_vision_fallback(image_bytes, mime_type, prompt)
+            if raw_reply:
+                provider = "gemini"
         except Exception as e:
             print(f"[Fallback] Gemini vision failed: {e}")
 
     # Layer 3: Offline message
     if not raw_reply:
-        return "⚠️ Abhi image analysis service busy hai. Thodi der baad dobara upload karke try karo!"
+        offline_msg = "⚠️ Abhi image analysis service busy hai. Thodi der baad dobara upload karke try karo!"
+        log_trace(
+            name="diet_image",
+            user_input=clean_question or "[image upload]",
+            output=offline_msg,
+            provider="offline",
+            latency_ms=(time.perf_counter() - t0) * 1000,
+            guardrail_flags=input_flags,
+            metadata={"model": "offline-fallback"},
+        )
+        return offline_msg
 
     # Output Guardrail
     out_check = sanitize_output(raw_reply, input_flags=input_flags, strict_veg=True)
+
+    # Observability Trace
+    log_trace(
+        name="diet_image",
+        user_input=clean_question or "[image upload]",
+        output=out_check.text,
+        provider=provider,
+        latency_ms=(time.perf_counter() - t0) * 1000,
+        guardrail_flags=out_check.flags,
+        metadata=trace_meta,
+    )
     return out_check.text
 
-def _run_groq_agent(user_message: str, verbose: bool = True) -> str:
-    """Run the Agentic loop on Groq: LLM -> optional tool calls -> final answer."""
+def _run_groq_agent(user_message: str, verbose: bool = True) -> tuple[str, dict]:
+    """Run the Agentic loop on Groq and return (reply_text, usage_metadata)."""
     client = get_groq_client()
+    total_in, total_out = 0, 0
 
     messages = [
         {"role": "system", "content": SYSTEM_PROMPT},
@@ -123,13 +171,22 @@ def _run_groq_agent(user_message: str, verbose: bool = True) -> str:
             temperature=0.4,
         )
 
+        # Accumulate token usage across tool-calling rounds
+        if getattr(response, "usage", None):
+            total_in += response.usage.prompt_tokens or 0
+            total_out += response.usage.completion_tokens or 0
+
         msg = response.choices[0].message
 
-        # Case 1: Groq ne koi tool call nahi maanga -> yehi final jawab hai
         if not msg.tool_calls:
-            return msg.content or "Sorry, I couldn't generate a response."
+            usage = {
+                "model": MODEL_NAME,
+                "input_tokens": total_in,
+                "output_tokens": total_out,
+                "total_tokens": total_in + total_out,
+            }
+            return msg.content or "Sorry, I couldn't generate a response.", usage
 
-        # Case 2: Groq ne tool(s) call karne ko bola -> pehle assistant message add karo
         messages.append(msg)
 
         for tool_call in msg.tool_calls:
@@ -140,8 +197,6 @@ def _run_groq_agent(user_message: str, verbose: bool = True) -> str:
                 print(f"[Agent Step {step + 1}] Calling tool: {fn_name}({fn_args})")
 
             tool_result = execute_tool(fn_name, fn_args)
-
-            # Tool ka output Groq ko wapas bhejne ke liye format
             messages.append(
                 {
                     "role": "tool",
@@ -150,16 +205,33 @@ def _run_groq_agent(user_message: str, verbose: bool = True) -> str:
                 }
             )
 
-    return "Reached maximum tool steps without a final answer."
+    usage = {
+        "model": MODEL_NAME,
+        "input_tokens": total_in,
+        "output_tokens": total_out,
+        "total_tokens": total_in + total_out,
+    }
+    return "Reached maximum tool steps without a final answer.", usage
 
 
 def run_coach_agent(user_message: str, verbose: bool = True) -> str:
-    """Guardrails (Input) -> Groq -> Gemini -> Offline Heuristic -> Guardrails (Output)."""
-    # 1. INPUT GUARDRAIL (LLM call se PEHLE)
+    """Guardrails (Input) -> Groq -> Gemini -> Offline Heuristic -> Guardrails (Output) -> Trace."""
+    t0 = time.perf_counter()
+
+    # 1. INPUT GUARDRAIL
     in_check = validate_input(user_message)
     if not in_check.allowed:
         if verbose:
             print(f"[Guardrail] Blocked input: {in_check.blocked_reason}")
+        log_trace(
+            name="coach_agent",
+            user_input=user_message,
+            output=in_check.text,
+            provider="blocked",
+            latency_ms=(time.perf_counter() - t0) * 1000,
+            guardrail_flags=in_check.flags,
+            blocked_reason=in_check.blocked_reason,
+        )
         return in_check.text
 
     # 2. Prompt steering agar user ne non-veg manga hai
@@ -170,28 +242,48 @@ def run_coach_agent(user_message: str, verbose: bool = True) -> str:
             "Do NOT recommend meat, fish, poultry, or eggs. Suggest Indian vegetarian alternatives instead.]"
         )
 
-    # 3. Existing 3-Tier Execution (raw_reply mein store karo)
+    # 3. 3-Tier Execution + provider/token tracking
     raw_reply = ""
+    provider = "none"
+    trace_meta = {}
+
     try:
-        raw_reply = _run_groq_agent(prompt_to_send, verbose=verbose)
+        raw_reply, trace_meta = _run_groq_agent(prompt_to_send, verbose=verbose)
+        if raw_reply:
+            provider = "groq"
     except Exception as e:
         if verbose:
             print(f"[Fallback] Groq agent failed: {e}")
 
     if not raw_reply:
         try:
-            raw_reply = gemini_text_fallback(prompt_to_send, system_prompt=SYSTEM_PROMPT)
+            raw_reply, trace_meta = gemini_text_fallback(prompt_to_send, system_prompt=SYSTEM_PROMPT)
+            if raw_reply:
+                provider = "gemini"
         except Exception as e:
             if verbose:
                 print(f"[Fallback] Gemini agent failed: {e}")
 
     if not raw_reply:
         raw_reply = heuristic_offline_reply(in_check.text)
+        provider = "offline"
+        trace_meta = {"model": "offline-heuristic"}
 
-    # 4. OUTPUT GUARDRAIL (UI ko return karne se PEHLE)
+    # 4. OUTPUT GUARDRAIL
     out_check = sanitize_output(raw_reply, input_flags=in_check.flags, strict_veg=True)
     if verbose and out_check.flags:
         print(f"[Guardrail] Output flags: {out_check.flags}")
+
+    # 5. OBSERVABILITY TRACE
+    log_trace(
+        name="coach_agent",
+        user_input=user_message,
+        output=out_check.text,
+        provider=provider,
+        latency_ms=(time.perf_counter() - t0) * 1000,
+        guardrail_flags=out_check.flags,
+        metadata=trace_meta,
+    )
 
     return out_check.text
 

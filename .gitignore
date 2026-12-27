@@ -7,3 +7,4 @@ __pycache__/
 data.db
 services/rag/chroma_db/
 services/agent/workout_history.db
+logs/
