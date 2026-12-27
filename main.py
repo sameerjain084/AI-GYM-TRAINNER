@@ -15,6 +15,8 @@ from groq import Groq
 from services.coaching.llm import LLMCoach
 from services.coaching.tts import TextToSpeech
 from services.coaching.voice_pipeline import VoicePipeline, autoplay_audio
+from services.agent.coach_agent import run_coach_agent, analyze_diet_image
+from services.agent.memory_db import log_workout
 from dotenv import load_dotenv
 load_dotenv()
 
@@ -107,12 +109,23 @@ def main():
 
             if end_session_button:
                 st.session_state.workout_started = False
-                
+
+                # Live workout ko Agent ke DB mein auto-save karo
+                sets_done = int(st.session_state.get("sets_completed", 0))
+                total_reps = int(st.session_state.get("reps", 0))
+                if total_reps > 0:
+                    log_workout(
+                        exercise=exercise,
+                        reps=total_reps,
+                        sets=max(sets_done, 1),
+                        notes="Auto-saved from live camera session",
+                    )
+
                 if st.session_state.voice_pipeline:
                     result = st.session_state.voice_pipeline.process_event(
                         event="workout_completed",
                         exercise=exercise,
-                        metrics={}
+                        metrics={},
                     )
                     if result:
                         st.session_state.audio_to_play, st.session_state.coach_feedback = result
@@ -185,7 +198,7 @@ def main():
                 border-radius: 0px;
                 padding: 48px 32px;
                 text-align: center;
-                color: #888;
+                color: #888; 
                 margin-top: 32px;
                 margin-bottom: 32px;
             ">
@@ -252,8 +265,49 @@ def main():
             st.table(agg_df, border="horizontal")
         else:
             st.info("No workout history found.")
+    st.divider()
+    st.markdown("#### AI Gym Coach (Ask anything)")
 
+    if "coach_messages" not in st.session_state:
+        st.session_state.coach_messages = []
 
+    for msg in st.session_state.coach_messages:
+        if msg["role"] == "user":
+            st.markdown(f"**You:** {msg['content']}")
+        else:
+            st.markdown(msg["content"])
+            st.markdown("---")
+
+    prompt = st.chat_input(
+        "Ask about form, Indian diet, recovery, or log a workout...",
+        accept_file=True,
+        file_type=["png", "jpg", "jpeg", "webp"],
+    )
+
+    if prompt:
+        user_query = prompt.text or "Analyze this meal/diet photo."
+        uploaded_img = prompt.files[0] if prompt.files else None
+
+        st.session_state.coach_messages.append({"role": "user", "content": user_query})
+        st.markdown(f"**You:** {user_query}")
+
+        with st.spinner("Thinking..."):
+            if uploaded_img is not None:
+                st.image(uploaded_img, width=280)
+                reply = analyze_diet_image(
+                    image_bytes=uploaded_img.getvalue(),
+                    mime_type=uploaded_img.type,
+                    user_question=user_query,
+                )
+            else:
+                reply = run_coach_agent(user_query, verbose=False)
+
+        st.markdown(reply)
+        st.markdown("---")
+        st.session_state.coach_messages.append({"role": "assistant", "content": reply})
 if __name__ == "__main__":
     main()
+
+
+
     
