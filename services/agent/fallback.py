@@ -4,7 +4,7 @@ from google.genai import types
 from services.agent.tools import execute_tool
 
 
-GEMINI_MODEL = "gemini-2.5-flash"
+GEMINI_MODEL = "gemini-3.5-flash-lite"
 
 
 def _extract_gemini_usage(resp) -> dict:

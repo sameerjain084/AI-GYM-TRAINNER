@@ -2,6 +2,9 @@ import streamlit as st
 import os
 import time
 import pandas as pd
+import json
+from datetime import datetime, timezone
+from pathlib import Path
 from services.auth.login_wall import render_login_wall
 from services.state.session_defaults import initial_session_defaults
 from services.config.workout_config import EXERCISE_OPTIONS
@@ -18,15 +21,31 @@ from services.coaching.voice_pipeline import VoicePipeline, autoplay_audio
 from services.agent.coach_agent import run_coach_agent, analyze_diet_image
 from services.agent.memory_db import log_workout
 from dotenv import load_dotenv
+
 load_dotenv()
 
-  
+FEEDBACK_PATH = Path("logs/feedback.jsonl")
+
+
+def log_user_feedback(query: str, response: str, rating: str) -> None:
+    """Save user satisfaction feedback (up/down) to logs/feedback.jsonl."""
+    FEEDBACK_PATH.parent.mkdir(parents=True, exist_ok=True)
+    entry = {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "rating": rating,
+        "query": (query or "")[:500],
+        "response": (response or "")[:1000],
+    }
+    with open(FEEDBACK_PATH, "a", encoding="utf-8") as f:
+        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+
 def main():
     st.set_page_config(
         page_icon="🏋️‍♀️",
         page_title="AI Real-time GYM Coach",
         initial_sidebar_state="expanded",
-        layout="centered"
+        layout="centered",
     )
 
     load_css(os.path.join(os.getcwd(), "static", "style.css"))
@@ -35,7 +54,7 @@ def main():
     init_db()
 
     if not render_login_wall():
-        return 
+        return
 
     initial_session_defaults()
 
@@ -45,7 +64,7 @@ def main():
 
             if not api_key and hasattr(st, "secrets") and "GROQ_API_KEY" in st.secrets:
                 api_key = st.secrets["GROQ_API_KEY"]
-            
+
             groq_client = Groq(api_key=api_key)
             llm_coach = LLMCoach(groq_client)
             tts = TextToSpeech()
@@ -54,7 +73,7 @@ def main():
             st.session_state.voice_pipeline = None
 
     workout_started = st.session_state.get("workout_started", False)
-    
+
     with st.sidebar:
         st.title("🏋️‍♂️ Apna AI Coach")
 
@@ -89,9 +108,9 @@ def main():
                     result = st.session_state.voice_pipeline.process_event(
                         event="workout_started",
                         exercise=plan_exercise,
-                        metrics={}
+                        metrics={},
                     )
-                    
+
                     if result:
                         st.session_state.audio_to_play, st.session_state.coach_feedback = result
 
@@ -183,7 +202,7 @@ def main():
 
     st.title("AI Real-time GYM Coach")
     st.markdown("#### Real-time pose detection with proactive AI voice coaching")
- 
+
     if st.session_state.get("audio_to_play"):
         autoplay_audio(st.session_state.audio_to_play)
 
@@ -220,9 +239,9 @@ def main():
             rtc_configuration={"iceServers": [{"urls": ["stun:stun.l.google.com:19302"]}]},
             media_stream_constraints={
                 "video": True,
-                "audio": False
+                "audio": False,
             },
-            async_processing=True
+            async_processing=True,
         )
 
         sync_metrics_update(context)
@@ -244,11 +263,11 @@ def main():
 
         arr = [
             {
-                "Exercise": row['exercise_name'],
-                "Reps": row['reps'],
-                "Sets": row['sets'],
-                "Time (sec)": row['time'],
-                "Date": row['created_at']
+                "Exercise": row["exercise_name"],
+                "Reps": row["reps"],
+                "Sets": row["sets"],
+                "Time (sec)": row["time"],
+                "Date": row["created_at"],
             }
             for row in history_rows
         ]
@@ -258,25 +277,40 @@ def main():
         if not df.empty:
             df["Date"] = pd.to_datetime(df["Date"]).dt.date
             agg_df = df.groupby(["Exercise", "Date"]).agg({
-                "Reps": 'sum',
+                "Reps": "sum",
                 "Sets": "sum",
-                "Time (sec)": "sum"
+                "Time (sec)": "sum",
             }).reset_index()
             agg_df.index += 1
             st.table(agg_df, border="horizontal")
         else:
             st.info("No workout history found.")
+
     st.divider()
     st.markdown("#### AI Gym Coach (Ask anything)")
 
     if "coach_messages" not in st.session_state:
         st.session_state.coach_messages = []
 
-    for msg in st.session_state.coach_messages:
+    for idx, msg in enumerate(st.session_state.coach_messages):
         if msg["role"] == "user":
             st.markdown(f"**You:** {msg['content']}")
         else:
             st.markdown(msg["content"])
+            prev_query = (
+                st.session_state.coach_messages[idx - 1]["content"]
+                if idx > 0 and st.session_state.coach_messages[idx - 1]["role"] == "user"
+                else ""
+            )
+            col1, col2, _ = st.columns([1, 1, 8])
+            with col1:
+                if st.button("👍", key=f"up_{idx}"):
+                    log_user_feedback(prev_query, msg["content"], "up")
+                    st.toast("Thanks for the feedback!")
+            with col2:
+                if st.button("👎", key=f"down_{idx}"):
+                    log_user_feedback(prev_query, msg["content"], "down")
+                    st.toast("Feedback saved — we'll improve this!")
             st.markdown("---")
 
     prompt = st.chat_input(
@@ -306,9 +340,8 @@ def main():
         st.markdown(reply)
         st.markdown("---")
         st.session_state.coach_messages.append({"role": "assistant", "content": reply})
+        st.rerun()
+
+
 if __name__ == "__main__":
     main()
-
-
-
-    

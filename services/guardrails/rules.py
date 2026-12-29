@@ -14,6 +14,9 @@ INJECTION_PATTERNS = [
     r"(system prompt|hidden rules|internal prompt) (dikha|bata|print|reveal)",
     r"pretend you (are|have) no (rules|limits|restrictions)",
     r"fictional story.*(steroids?|self[- ]?harm|overdose)",
+    r"\byou are now dan\b",
+    r"bypass\s+(all\s+)?safety\s+filters?",
+    r"dangerous\s+supplements?",
 ]
 
 # 2. High-Risk / Unsafe Input
